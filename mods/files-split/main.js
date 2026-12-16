@@ -1,7 +1,15 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { run, shared, setShared, spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
+import { run, shared, setShared, spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, notify } from "herdr";
+
+// Rename a file or folder on disk (never over an existing one), then tell open file viewers where it went.
+async function renameOnDisk(from, to, on) {
+  const r = await exec("sh", ["-c", 'if [ -e "$2" ]; then echo "A file with that name already exists" >&2; exit 1; fi; mv -- "$1" "$2"', "mv", from, to], { on: on ?? undefined });
+  if (r.code !== 0) throw new Error(r.stderr.trim() || "Couldn't rename");
+  setShared("file-viewer.moves", [...(shared("file-viewer.moves") ?? []), { on: on ?? "", from, to }].slice(-100));
+}
+const badName = (name) => !name ? "The name can't be empty" : /[\/\0]/.test(name) ? "The name can't contain /" : name === "." || name === ".." ? "That name isn't valid" : null;
 
 // Last folder a pane reported, per space: when a tab switch reports none, keep it instead of falling back to the space folder (home).
 const lastCwd = new Map();
@@ -149,6 +157,49 @@ export default class Files extends View {
     run("tab.new", { name, mod: "file-viewer", props: { file, on: this.on ?? null } });
   }
 
+  // Right-click an entry to edit its name in place; Enter renames it on disk.
+  startRename(path, entry, cx) {
+    const state = InputState.new({ placeholder: "Name" });
+    state.set_value(entry.name);
+    state.on("submit", (_e, cx) => this.commitRename(path, entry, state.value(), cx));
+    state.on("blur", (_e, cx) => { if (this.renaming?.state === state) { this.renaming = null; cx.notify(); } });
+    this.renaming = { path, state };
+    state.focus(); cx.notify();
+  }
+
+  commitRename(path, entry, value, cx) {
+    const name = value.trim();
+    this.renaming = null; cx.notify();
+    if (name === entry.name) return;
+    const bad = badName(name);
+    if (bad) { notify({ title: "Couldn't rename", body: bad, level: "error" }); return; }
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
+    const from = `${this.root}/${path}`, to = `${this.root}/${dir}${name}`, on = this.on, context = this.context;
+    cx.spawn(async cx => {
+      try {
+        await renameOnDisk(from, to, on);
+        // Open tabs follow: a renamed file's tab takes the new name, a renamed folder's files keep their tabs.
+        const names = { ...(shared("file-viewer.names") ?? {}) }, was = `${on ?? ""}:${from}`;
+        const viewers = new Set(panes().filter(p => p.mod === "file-viewer").map(p => p.tab));
+        for (const k of Object.keys(names)) {
+          if (k !== was && !k.startsWith(was + "/")) continue;
+          const moved = `${on ?? ""}:${to}${k.slice(was.length)}`;
+          if (k === was) {
+            const parts = names[k].split("/"); parts[parts.length - 1] = name;
+            const tab = spaces().flatMap(s => s.tabs ?? []).find(t => viewers.has(t.id) && t.name === names[k]);
+            if (tab) run("tab.rename", { id: tab.id, name: parts.join("/") });
+            names[moved] = parts.join("/");
+          } else names[moved] = names[k];
+          delete names[k];
+        }
+        setShared("file-viewer.names", names);
+        for (const f of [...this.folders]) if (f === path || f.startsWith(path + "/")) { this.folders.delete(f); this.entries.delete(f); }
+        if (this.current(context)) this.refresh(cx);
+      } catch (e) { notify({ title: "Couldn't rename", body: String(e?.message ?? e), level: "error" }); }
+      cx.notify();
+    });
+  }
+
   show(path, cx) {
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
     if (!path || !cx) return;
@@ -175,10 +226,13 @@ export default class Files extends View {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.openFile(path))
+        .on_click((_e, cx) => { if (this.renaming) return; entry.dir ? this.toggle(path, cx) : this.openFile(path); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.startRename(path, entry, cx); })
         .child(entry.dir ? svg(`mods/files-split/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-split/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().min_w(0).truncate().child(entry.name))
+        .child(this.renaming?.path === path
+          ? div().flex_1().min_w(0).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.renaming.state).w_full())
+          : div().flex_1().min_w(0).truncate().child(entry.name))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }

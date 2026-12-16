@@ -79,6 +79,17 @@ function enlargeSvg(text, target = 1024) {
   return text.slice(0, m.index) + tag + text.slice(m.index + m[0].length);
 }
 
+// Where a file went after being renamed in the tabs bar or the Files tree (shared "file-viewer.moves").
+function movedTo(file, on, moves) {
+  let f = file;
+  for (const m of moves) {
+    if (m.on !== (on ?? "")) continue;
+    if (f === m.from) f = m.to;
+    else if (f.startsWith(m.from + "/")) f = m.to + f.slice(m.from.length);
+  }
+  return f;
+}
+
 const ZOOMS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
 
 export default class FileViewer extends View {
@@ -103,7 +114,12 @@ export default class FileViewer extends View {
     }
     if (!this.image) cx.spawn(async cx => {
       try {
-        const text = await readTextFile(file, { on: on ?? undefined });
+        let text = await readTextFile(file, { on: on ?? undefined });
+        if (text === null) {
+          // Renamed while this tab was closed or the app was off: follow it.
+          const to = movedTo(file, on, shared("file-viewer.moves") ?? []);
+          if (to !== file) { this.file = to; text = await readTextFile(to, { on: on ?? undefined }); }
+        }
         if (text === null) this.error = "This file is no longer available";
         else if (text.includes("\0")) this.error = "Binary file · no text preview";
         else {
@@ -274,7 +290,12 @@ export default class FileViewer extends View {
     cx.spawn(async cx => {
       try {
         const disk = await readTextFile(this.file, { on: this.on ?? undefined });
-        if (disk === null) { if (!this.gone) { this.gone = true; cx.notify(); } }
+        if (disk === null) {
+          // Renamed from the tabs bar or the Files tree: follow the file to its new name.
+          const to = movedTo(this.file, this.on, shared("file-viewer.moves") ?? []);
+          if (to !== this.file) { this.file = to; this.gone = false; cx.notify(); }
+          else if (!this.gone) { this.gone = true; cx.notify(); }
+        }
         else {
           if (this.gone) { this.gone = false; cx.notify(); }
           if (disk !== this.disk && !disk.includes("\0") && !this.saving) {
